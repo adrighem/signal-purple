@@ -116,7 +116,7 @@ def validate_release_workflows() -> None:
         [
             "id: app-token",
             "actions/create-github-app-token@"
-            "64ab729a6294000f5aa4a4bc0b73d1f32bc45510",
+            "f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc",
             "client-id: ${{ vars.RELEASE_PLEASE_APP_CLIENT_ID }}",
             "private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}",
             "permission-contents: write",
