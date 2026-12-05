@@ -1,7 +1,7 @@
 # Handover: Pre-Key Misalignment, SQLite Contention, and Envelope Drops
 
 Date: 2026-11-14
-Status: Phase 1A, 1B, 1C and 2B done (2026-11-15). Remaining: live verification.
+Status: Phase 1A, 1B, 1C and 2B done (2026-11-15). Reception livelock follow-up fixed (2026-12-05), see section 6.
 Components: `adrighem/presage`, `libsignal-service-rs`, `presage-store-sqlite`, `signal-purple`
 
 ---
@@ -121,3 +121,29 @@ The proposed mitigation plan was submitted for frontier architectural review (Ge
 1. Live verification (handover item 3): no "Bad encrypted message" after bootup contention.
 2. Fork CI enabled 2026-11-15 on adrighem/presage and adrighem/libsignal-service-rs; pre-existing lint debt fixed (libsignal-service-rs#2, presage#2).
 3. 2A coordination (replace the 1.5 s avatar delay) only if contention persists after 1C.
+
+---
+
+## 6. Follow-up: reception livelock (2026-12-05)
+
+Live verification of 1A found reception days behind: about one message per
+two minute cycle, with `pool timed out while waiting for an open connection`
+every 30 s and almost no envelope ACKs sent.
+
+- **Cause.** Presage polled contact profile workers only between envelopes.
+  A worker parked while holding the single pool connection, or first in line
+  for it, was never polled again, so the next envelope waited out the 30 s pool
+  timeout on each of its four attempts and the stream ended without an ACK.
+  Before 1A the envelope was skipped after one timeout; 1A turned that into
+  redelivery of the same backlog on every reconnect.
+- **Fix.** adrighem/presage#3 spawns the workers on the local set and aborts
+  them with the stream. Startup phases went from ~120 s to 0.3 s and a 587
+  message backlog drained in ~45 s.
+- **Second stall.** With 64 or more group messages queued for an authoritative
+  group snapshot, live reception stopped before the queue-empty marker that
+  starts the group sync could arrive, costing 30 s per connection.
+  signal-purple now starts the sync when the replay queue is blocked on group
+  messages.
+- **Diagnosability.** Rust `tracing` output is not forwarded to Purple, so
+  `pidgin --debug` showed none of this. An opt-in forwarder for warn and error
+  events is worth adding.
