@@ -10,6 +10,7 @@ Build-Depends:
  libclang-dev,
  libgdk-pixbuf-2.0-dev (>= 2.42),
  libglib2.0-dev (>= 2.70),
+ libprotobuf-dev,
  libpurple-dev (>= 2.14),
  libsecret-1-dev (>= 0.20),
  ninja-build,

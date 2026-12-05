@@ -524,6 +524,7 @@ pub(crate) async fn send_receipt_at_timestamp(
         send_timestamp,
     ))
     .await
+    .map(drop)
 }
 
 #[cfg(test)]

@@ -33,7 +33,7 @@ jobs:
             apt-utils build-essential clang clang-format-19 cmake ffmpeg git gnupg \
             libclang-dev libgdk-pixbuf-2.0-dev libglib2.0-dev \
             libpurple-dev libsecret-1-dev libssl-dev ninja-build pkg-config \
-            protobuf-compiler python3 util-linux xz-utils
+            protobuf-compiler libprotobuf-dev python3 util-linux xz-utils
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
@@ -75,7 +75,7 @@ jobs:
             build-essential ca-certificates clang clang-format-19 cmake curl ffmpeg \
             git gzip libclang-dev libgdk-pixbuf-2.0-dev libglib2.0-dev \
             libpurple-dev libsecret-1-dev libssl-dev ninja-build pkgconf \
-            protobuf-compiler tar util-linux
+            protobuf-compiler libprotobuf-dev tar util-linux
 
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -178,7 +178,7 @@ jobs:
             build-essential ca-certificates clang cmake curl ffmpeg git gzip \
             libclang-dev libgdk-pixbuf-2.0-dev libglib2.0-dev libpurple-dev \
             libsecret-1-dev libssl-dev ninja-build pkgconf \
-            protobuf-compiler tar util-linux
+            protobuf-compiler libprotobuf-dev tar util-linux
 
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1

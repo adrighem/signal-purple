@@ -134,6 +134,8 @@ async fn run(
     };
     // Previews are generated only through the bounded link-preview pipeline.
     manager.set_link_previews_enabled(false);
+    // Delivery receipts go out from the projection queue, once Purple has the message.
+    manager.set_delivery_receipts_enabled(false);
     let link_previews =
         link_previews.then(|| LinkPreviewPipeline::new(manager.clone(), LINK_PREVIEW_TIMEOUT));
 

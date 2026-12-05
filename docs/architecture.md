@@ -16,6 +16,11 @@ crypto, storage, linking, sync, and message normalization.
 
 Presage, libsignal-service-rs, and libsignal are exact Git revisions recorded in
 the lockfile. Purple never calls their unstable interfaces directly.
+Presage and libsignal-service-rs are the adrighem forks, which merge their
+upstreams; each fork's README lists what it carries on top. Presage keys a
+cached avatar by its CDN path, so the core reads a contact or group avatar
+through the stored profile or group record, and a changed avatar reads as
+missing until it is fetched again.
 
 ## ABI and ownership
 
@@ -175,6 +180,9 @@ direct messaging remains available.
   event. Deleted, reaction, and view-once messages carry no preview.
 - Own-device `SynchronizeMessage` values render as outgoing messages.
 - Delivery receipts are queued when Presage marks an envelope as needing one.
+  Presage's own receipt sending is switched off
+  (`set_delivery_receipts_enabled(false)`), so a receipt goes out once, after
+  Purple has the message.
   The deduplicated process-memory queue holds at most 4096 exact message
   timestamps; overload drops excess receipt metadata with one transient warning
   per saturation episode rather than growing without bound.
