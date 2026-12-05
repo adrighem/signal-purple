@@ -10,8 +10,6 @@ All notable changes are documented here. The project follows
 ### Features
 
 * **core:** merge upstream presage and libsignal 0.108 (full long messages, blocked contacts dropped, avatars refetched; the store upgrade is one-way) ([f9528ff](https://github.com/adrighem/signal-purple/commit/f9528ff3f784c4f57207012b4c3b77c46ea607a6))
-* **core:** merge upstream presage and libsignal 0.108 (full long messages, blocked contacts dropped, avatars refetched; the store upgrade is one-way) ([5f4fd60](https://github.com/adrighem/signal-purple/commit/5f4fd607c341c04810d26b7d92583fb721d94dfa))
-* **core:** merge upstream presage and libsignal 0.108 (full long messages, blocked contacts dropped, avatars refetched; the store upgrade is one-way) ([3b13694](https://github.com/adrighem/signal-purple/commit/3b13694035c5031bc129cd9f492967ba55e5907f))
 
 
 ### Bug Fixes
