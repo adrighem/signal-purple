@@ -768,3 +768,13 @@ schema.
 - Open PRs: none. Open issues: none. Dependabot alerts: none. Code scanning alerts: none.
 - Residual: live verification tests 3-9 from `work/prekey-misalignment-handover-2026-11-14.md` remain open; a v1.8.1 patch release is the remediation path if a defect surfaces.
 - Caveat recorded: merging Dependabot lock PRs while a release PR is open makes Release Please regenerate the release PR from the stale manifest baseline. Sequence future runs: merge the release PR first, or rebase and re-pin its lock after dependency merges.
+
+## 2026-12-05 — Reception livelock fixed, forks merged with upstream
+
+- Report: reception days behind. Reproduced live: each connection received about 180 KB, sent almost no envelope ACKs, and ended after 120 s; about one message per cycle.
+- Cause and fix: Presage polled contact profile workers only between envelopes, so a worker parked on the single SQLite connection starved the next envelope through four 30 s pool timeouts. Fixed in adrighem/presage PR:3 (workers are spawned). A second stall, live reception stopping at 64 queued group messages before the queue-empty marker could start the group sync, fixed in PR:134. Detail in `work/prekey-misalignment-handover-2026-11-14.md` section 6.
+- Upstream sync: adrighem/libsignal-service-rs PR:4 (up to `bd40cb49`) and adrighem/presage PR:4 (up to `529da9b1`, libsignal 0.108), then PR:135 here. Fork behaviour kept where upstream went another way: receive-loop retry without ACK, pre-key refresh after queue drain, primary-device contact sync, single pool connection. Presage's new delivery receipts are switched off in favour of the projection queue. Pre-key removal was reworked for libsignal 0.108's call order.
+- Build: libsignal 0.108 needs `libprotobuf-dev`; added to CI, the release image, `debian/control` and the docs.
+- Live validation on a real account: eight store migrations ran, contact and group snapshots applied, a 587 message backlog drained in about 45 s before the sync, and a message in each direction arrived in real time after it.
+- Caveat recorded: Release Please ignores `refactor` and `build` commits, so PR:135 did not reach the release PR until it was retitled `feat` with a commit override. Title dependency syncs that change user-visible behaviour as `feat` or `fix` from the start.
+- Open: forward Rust warn and error tracing to Purple debug behind an opt-in switch; this incident was invisible in `pidgin --debug`.
