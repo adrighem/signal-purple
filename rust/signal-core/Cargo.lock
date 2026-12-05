@@ -1957,7 +1957,7 @@ dependencies = [
 [[package]]
 name = "libsignal-service"
 version = "0.1.0"
-source = "git+https://github.com/adrighem/libsignal-service-rs?branch=main#7312d1b1250086009973b54ed511084bcd704933"
+source = "git+https://github.com/adrighem/libsignal-service-rs?branch=main#7a29f76a8be7a5cee5d20fbf4b8c289ca021a71d"
 dependencies = [
  "aes 0.9.3",
  "aes-gcm",
@@ -2546,7 +2546,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 [[package]]
 name = "presage"
 version = "0.8.0-dev"
-source = "git+https://github.com/adrighem/presage.git?branch=main#ae1cc93d7500e1f13e8038618de5de69234a5540"
+source = "git+https://github.com/adrighem/presage.git?branch=main#f929c49117f7b632cd4f26a846887c556ea7c91a"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2573,7 +2573,7 @@ dependencies = [
 [[package]]
 name = "presage-store-sqlite"
 version = "0.8.0-dev"
-source = "git+https://github.com/adrighem/presage.git?branch=main#ae1cc93d7500e1f13e8038618de5de69234a5540"
+source = "git+https://github.com/adrighem/presage.git?branch=main#f929c49117f7b632cd4f26a846887c556ea7c91a"
 dependencies = [
  "async-trait",
  "bytes",

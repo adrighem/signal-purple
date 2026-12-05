@@ -119,7 +119,10 @@ drift which separate C-only and Rust-only assertions cannot detect.
    drain. The ready actor replays it through at most 64 acknowledgement-pending
    projections, interleaving acknowledgements and control work instead of
    emitting an unbounded startup burst. Receive-side backpressure also caps
-   live messages deferred while group authority is unavailable at 64.
+   live messages deferred while group authority is unavailable at 64. When
+   that cap stops live reception before the server's queue-empty marker can
+   arrive, the group refresh that normally follows the marker starts at once,
+   so a backlog of group messages cannot stall the queue drain.
 
 This ordering prevents sends before queued profile, session, and sender-key
 updates have been applied. The queue contains envelopes addressed to this
