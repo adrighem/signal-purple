@@ -12,7 +12,7 @@ Install system dependencies:
 sudo apt install build-essential clang-format-19 cmake ffmpeg git gnupg \
   ninja-build pkg-config python3 util-linux xz-utils \
   libpurple-dev libglib2.0-dev libgdk-pixbuf-2.0-dev libsecret-1-dev libssl-dev \
-  clang libclang-dev protobuf-compiler
+  clang libclang-dev protobuf-compiler libprotobuf-dev
 rustup toolchain install 1.95.0 --component rustfmt,clippy
 ```
 

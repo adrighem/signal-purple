@@ -126,7 +126,7 @@ On Debian 13 or Ubuntu 24.04 LTS:
 ```sh
 sudo apt install pidgin ffmpeg git gnupg build-essential cmake ninja-build pkg-config python3 \
   libpurple-dev libglib2.0-dev libgdk-pixbuf-2.0-dev libsecret-1-dev \
-  libssl-dev clang libclang-dev protobuf-compiler util-linux xz-utils
+  libssl-dev clang libclang-dev protobuf-compiler libprotobuf-dev util-linux xz-utils
 ```
 
 Install [rustup](https://rustup.rs/), then install the pinned toolchain when the
