@@ -177,7 +177,16 @@ impl StorageRepository {
         uuid: Uuid,
         profile_key: ProfileKey,
     ) -> Result<Option<Vec<u8>>, SqliteStoreError> {
-        self.store.profile_avatar(uuid, profile_key).await
+        // The store keys an avatar by its CDN path, so a changed avatar reads as missing.
+        let Some(path) = self
+            .store
+            .profile(uuid, profile_key)
+            .await?
+            .and_then(|profile| profile.avatar)
+        else {
+            return Ok(None);
+        };
+        self.store.profile_avatar(uuid, profile_key, &path).await
     }
 
     // --- Groups & Avatars ---
@@ -197,7 +206,14 @@ impl StorageRepository {
     }
 
     pub async fn group_avatar(&self, key: [u8; 32]) -> Result<Option<Vec<u8>>, SqliteStoreError> {
-        self.store.group_avatar(key).await
+        // See `contact_avatar`.
+        let Some(group) = self.store.group(key).await? else {
+            return Ok(None);
+        };
+        if group.avatar.is_empty() {
+            return Ok(None);
+        }
+        self.store.group_avatar(key, &group.avatar).await
     }
 
     pub async fn active_group(

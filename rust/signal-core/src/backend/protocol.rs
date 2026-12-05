@@ -61,6 +61,7 @@ impl SignalProtocol for Manager<SqliteStore, Registered> {
     ) -> Result<(), String> {
         Manager::send_message(self, recipient, message, timestamp)
             .await
+            .map(drop)
             .map_err(|error| error.to_string())
     }
 
@@ -72,6 +73,7 @@ impl SignalProtocol for Manager<SqliteStore, Registered> {
     ) -> Result<(), String> {
         Manager::send_message_to_group(self, group_key, message, timestamp)
             .await
+            .map(drop)
             .map_err(|error| error.to_string())
     }
 
