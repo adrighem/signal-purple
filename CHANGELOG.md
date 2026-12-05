@@ -4,6 +4,20 @@ All notable changes are documented here. The project follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for stable releases.
 
+## [1.9.0](https://github.com/adrighem/signal-purple/compare/v1.8.0...v1.9.0) (2026-12-05)
+
+
+### Features
+
+* **core:** merge upstream presage and libsignal 0.108 (full long messages, blocked contacts dropped, avatars refetched; the store upgrade is one-way) ([f9528ff](https://github.com/adrighem/signal-purple/commit/f9528ff3f784c4f57207012b4c3b77c46ea607a6))
+
+
+### Bug Fixes
+
+* **core:** start group sync when a group backlog stalls reception ([20b8c70](https://github.com/adrighem/signal-purple/commit/20b8c708e502d9ab5efe2de1ecd67bec164c240d))
+* **core:** unblock slow message reception ([7e79ab6](https://github.com/adrighem/signal-purple/commit/7e79ab659aae1c2a9c155e7769f2146e5c742dff))
+* **deps:** bump presage so profile workers cannot starve reception ([998f65a](https://github.com/adrighem/signal-purple/commit/998f65a722e802c065cffea321e70774073e3a4e))
+
 ## [1.8.0](https://github.com/adrighem/signal-purple/compare/v1.7.1...v1.8.0) (2026-11-21)
 
 
