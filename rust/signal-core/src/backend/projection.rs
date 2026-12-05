@@ -164,6 +164,12 @@ impl MessageReplayQueue {
             .saturating_add(self.waiting_for_groups.len())
             < MAX_PENDING_MESSAGE_PROJECTIONS
     }
+
+    /// Whether live reception is stopped by messages that only an
+    /// authoritative group snapshot can release.
+    pub(crate) fn is_blocked_on_groups(&self) -> bool {
+        !self.waiting_for_groups.is_empty() && !self.can_accept_live_message()
+    }
 }
 
 pub(crate) fn content_has_group_context(content: &ContentBody) -> bool {
@@ -675,6 +681,26 @@ mod tests {
         replay.activate_groups();
         replay.pop_ready().unwrap();
         assert!(replay.can_accept_live_message());
+    }
+
+    #[test]
+    fn replay_queue_reports_a_backlog_only_a_group_snapshot_can_release() {
+        let mut replay = MessageReplayQueue::default();
+        for timestamp_ms in 1..=MAX_PENDING_MESSAGE_PROJECTIONS as u64 {
+            replay.push(projection_test_content(timestamp_ms, false), false);
+        }
+        assert!(!replay.can_accept_live_message());
+        assert!(!replay.is_blocked_on_groups());
+
+        replay.pop_ready().unwrap();
+        replay.push(projection_test_content(1, true), false);
+        assert!(replay.is_blocked_on_groups());
+
+        replay.pop_ready().unwrap();
+        assert!(!replay.is_blocked_on_groups());
+        replay.push(projection_test_content(2, true), false);
+        replay.activate_groups();
+        assert!(!replay.is_blocked_on_groups());
     }
 
     #[test]

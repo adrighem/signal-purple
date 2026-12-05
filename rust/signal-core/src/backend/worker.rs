@@ -348,6 +348,21 @@ impl ConnectionSession {
         .await;
     }
 
+    fn spawn_group_sync(
+        &self,
+        result_tx: &tokio_mpsc::Sender<Result<(), String>>,
+    ) -> tokio::task::JoinHandle<()> {
+        spawn_group_sync(
+            self.manager.clone(),
+            self.sink.clone(),
+            self.departed_groups.clone(),
+            self.avatar_cache.clone(),
+            self.metadata_cache.clone(),
+            self.shutdown.clone(),
+            result_tx.clone(),
+        )
+    }
+
     /// Runs while `session.is_recovering()`: drains deferred commands, then
     /// waits out the backoff delay while still servicing acks and attachment
     /// completions. `Break` means the worker should exit outright (shutdown,
@@ -575,12 +590,25 @@ impl ConnectionSession {
                 }
             };
         }
+        // The sync normally starts on `QueueEmpty`. A backlog of group messages
+        // fills the replay queue first, which stops live reception and so keeps
+        // `QueueEmpty` from arriving; start the sync early then. Once per
+        // connection: a failed sync is retried by `group_sync_retry_tick`.
+        let mut early_group_sync_started = false;
         loop {
             let session_ready = self.session.is_ready();
             let groups_authoritative = self.session.groups_authoritative();
             let groups_dirty = self.session.groups_dirty();
             if groups_authoritative {
                 self.replay.activate_groups();
+            }
+            if !early_group_sync_started
+                && session_ready
+                && receive_tasks.group_sync.is_none()
+                && self.replay.is_blocked_on_groups()
+            {
+                early_group_sync_started = true;
+                receive_tasks.group_sync = Some(self.spawn_group_sync(group_sync_tx));
             }
             if self.projection.has_capacity()
                 && let Some(content) = self.replay.pop_ready()
@@ -629,15 +657,7 @@ impl ConnectionSession {
                                 let _ = start.send(());
                             }
                             if receive_tasks.group_sync.is_none() && !groups_authoritative {
-                                receive_tasks.group_sync = Some(spawn_group_sync(
-                                    self.manager.clone(),
-                                    self.sink.clone(),
-                                    self.departed_groups.clone(),
-                                    self.avatar_cache.clone(),
-                                    self.metadata_cache.clone(),
-                                    self.shutdown.clone(),
-                                    group_sync_tx.clone(),
-                                ));
+                                receive_tasks.group_sync = Some(self.spawn_group_sync(group_sync_tx));
                             }
                             if groups_dirty {
                                 match phase_or_stop!(emit_group_snapshot(
@@ -860,15 +880,7 @@ impl ConnectionSession {
                     }
                 }
                 _ = self.group_sync_retry_tick.tick(), if session_ready && !groups_authoritative && receive_tasks.group_sync.is_none() => {
-                    receive_tasks.group_sync = Some(spawn_group_sync(
-                        self.manager.clone(),
-                        self.sink.clone(),
-                        self.departed_groups.clone(),
-                        self.avatar_cache.clone(),
-                        self.metadata_cache.clone(),
-                        self.shutdown.clone(),
-                        group_sync_tx.clone(),
-                    ));
+                    receive_tasks.group_sync = Some(self.spawn_group_sync(group_sync_tx));
                 }
                 _ = wait_for_shutdown(&mut self.shutdown) => {
                     self.stop_active_and_drain(receive_tasks).await;
