@@ -322,7 +322,7 @@ def validate_release_workflows() -> None:
             "--detach-sign",
             "gpgv --keyring",
             "actions/upload-pages-artifact@"
-            "fc324d3547104276b827a68afc52ff2a11cc49c9",
+            "184611a949513b20f61dfa428290541c8711cfdf",
             "environment:\n      name: github-pages",
             "id-token: write",
             "pages: write",
