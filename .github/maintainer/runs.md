@@ -778,3 +778,15 @@ schema.
 - Live validation on a real account: eight store migrations ran, contact and group snapshots applied, a 587 message backlog drained in about 45 s before the sync, and a message in each direction arrived in real time after it.
 - Caveat recorded: Release Please ignores `refactor` and `build` commits, so PR:135 did not reach the release PR until it was retitled `feat` with a commit override. Title dependency syncs that change user-visible behaviour as `feat` or `fix` from the start.
 - Open: forward Rust warn and error tracing to Purple debug behind an opt-in switch; this incident was invisible in `pidgin --debug`.
+
+## 2027-01-02 - Maintainer triage, dependency update, and wake/stop fixes
+
+- Merged Dependabot PR #147 bumping tokio from 1.55.0 to 1.55.1 in `rust/signal-core` via squash-and-merge. Cleaned Dependabot notification.
+- Resolved uncommitted changes from prior work:
+  - Removed obsolete debug script `patch_sender.py`.
+  - Implemented immediate session recovery on wake via `SessionState::request_immediate_reconnect()`, ensuring `EVENT_RECOVERING` is emitted promptly.
+  - Implemented immediate cancellation of idle receive streams in `forward_stream_to_channel` by selecting on `stop_rx.changed()`, avoiding the 250 ms timeout wait.
+  - Retained session repair tracking (`SessionRepairs`) and link preview projection enhancements.
+- Rebased local commits onto `origin/main` cleanly; resolved conflicts in `Cargo.lock`, `coordinator.rs`, `projection.rs`, `protocol.rs`, and `worker.rs`.
+- Host build environment: installed `libprotobuf-dev` to satisfy protobuf duration definitions required by `libsignal-net-grpc`.
+- All 163 unit tests across 2 suites passed with 0 failures (`cargo test`).

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::channel::oneshot;
 use futures::{FutureExt, StreamExt, pin_mut};
@@ -23,8 +23,8 @@ use super::coordinator::{
     ActiveReceiveTasks, AttachmentCompletion, AttachmentTaskControl, AttachmentTaskResult,
     CommandContext, DepartedGroups, GROUP_SYNC_RETRY_SECS, MessageTimestampAllocator,
     MetadataCache, OutgoingAttachment, RECEIVE_EVENT_QUEUE_CAPACITY, ReceiveStartError,
-    RecoveryTransition, SHUTDOWN_CLEANUP_TIMEOUT, SentMessage, SessionState, emit_account_identity,
-    emit_contact_snapshot, emit_group_snapshot, emit_identity_changes,
+    RecoveryTransition, SHUTDOWN_CLEANUP_TIMEOUT, SentMessage, SessionState, SleepMonitor,
+    emit_account_identity, emit_contact_snapshot, emit_group_snapshot, emit_identity_changes,
     fetch_missing_avatars_after_queue_drain, handle_attachment_completion, handle_command,
     load_unprojected_messages, qr_png, receive_error_is_transient,
     request_contacts_after_queue_drain, spawn_group_sync, upload_and_send_attachment,
@@ -39,6 +39,7 @@ use super::projection::{
     drain_acknowledgments, finish_delivery_receipt_attempt, process_acknowledgments,
     project_content, spawn_delivery_receipt_attempt,
 };
+use super::protocol::SignalProtocol;
 use super::shutdown::{await_or_shutdown, finish_shutdown_cleanup, wait_for_shutdown};
 use crate::acknowledgment::AcknowledgmentInbox;
 #[cfg(test)]
@@ -289,6 +290,7 @@ struct ConnectionSession {
     acknowledgment_retry_tick: tokio::time::Interval,
     group_sync_retry_tick: tokio::time::Interval,
     session: SessionState,
+    sleep_monitor: SleepMonitor,
 }
 
 impl ConnectionSession {
@@ -331,8 +333,12 @@ impl ConnectionSession {
         .await;
     }
 
-    async fn stop_receive_and_drain(&mut self, receive_task: &mut tokio::task::JoinHandle<()>) {
-        stop_receive_driver(receive_task).await;
+    async fn stop_receive_and_drain(
+        &mut self,
+        receive_task: &mut tokio::task::JoinHandle<()>,
+        receive_stop: &tokio::sync::watch::Sender<bool>,
+    ) {
+        stop_receive_driver(receive_stop, receive_task).await;
         self.stop_and_drain().await;
     }
 
@@ -413,6 +419,10 @@ impl ConnectionSession {
                 }
                 _ = self.acknowledgment_retry_tick.tick() => {
                     self.acknowledgments.activate_retries();
+                    if self.sleep_monitor.check() {
+                        self.session.enter_immediate_recovery("System wake detected".to_owned());
+                        return ControlFlow::Continue(());
+                    }
                 }
                 completed = self.attachment_tasks.join_next(),
                     if !self.attachment_tasks.is_empty() =>
@@ -447,6 +457,7 @@ impl ConnectionSession {
         &mut self,
         receive_started: &mut Pin<Box<oneshot::Receiver<Result<(), ReceiveStartError>>>>,
         receive_task: &mut tokio::task::JoinHandle<()>,
+        receive_stop: &tokio::sync::watch::Sender<bool>,
     ) -> ControlFlow<Result<(), String>, Result<(), ReceiveStartError>> {
         loop {
             tokio::select! {
@@ -460,7 +471,7 @@ impl ConnectionSession {
                 }
                 command = self.commands.recv(), if self.session.is_recovering() => {
                     let Some(command) = command else {
-                        self.stop_receive_and_drain(receive_task).await;
+                        self.stop_receive_and_drain(receive_task, receive_stop).await;
                         return ControlFlow::Break(Ok(()));
                     };
                     handle_recovery_command(command, &mut self.deferred_commands);
@@ -474,12 +485,19 @@ impl ConnectionSession {
                         true,
                     );
                     if await_or_shutdown(phase, &mut self.shutdown).await.is_none() {
-                        self.stop_receive_and_drain(receive_task).await;
+                        self.stop_receive_and_drain(receive_task, receive_stop).await;
                         return ControlFlow::Break(Ok(()));
                     }
                 }
                 _ = self.acknowledgment_retry_tick.tick() => {
                     self.acknowledgments.activate_retries();
+                    if self.sleep_monitor.check() {
+                        self.session.request_immediate_reconnect();
+                        return ControlFlow::Continue(Err(ReceiveStartError {
+                            message: "System wake detected".to_owned(),
+                            transient: true,
+                        }));
+                    }
                 }
                 completed = self.attachment_tasks.join_next(),
                     if self.session.is_recovering() && !self.attachment_tasks.is_empty() =>
@@ -492,13 +510,13 @@ impl ConnectionSession {
                             completed,
                         );
                         if await_or_shutdown(phase, &mut self.shutdown).await.is_none() {
-                            self.stop_receive_and_drain(receive_task).await;
+                            self.stop_receive_and_drain(receive_task, receive_stop).await;
                             return ControlFlow::Break(Ok(()));
                         }
                     }
                 }
                 _ = wait_for_shutdown(&mut self.shutdown) => {
-                    self.stop_receive_and_drain(receive_task).await;
+                    self.stop_receive_and_drain(receive_task, receive_stop).await;
                     return ControlFlow::Break(Ok(()));
                 },
             }
@@ -548,17 +566,7 @@ impl ConnectionSession {
             self.session.groups_authoritative(),
         ));
         phase_or_stop!(emit_identity_changes(&self.manager, &self.sink));
-        phase_or_stop!(retry_outbox(
-            &mut self.manager,
-            &self.repo,
-            &self.sink,
-            &self.departed_groups,
-            &self.metadata_cache,
-            self.session.groups_authoritative(),
-        ));
-        phase_or_stop!(emit_identity_changes(&self.manager, &self.sink));
         self.session.mark_ready();
-        self.projection.delivery_receipts.activate_retries();
         self.ready.store(true, Ordering::Release);
         self.sink.emit(Event {
             kind: EVENT_READY,
@@ -597,6 +605,8 @@ impl ConnectionSession {
         // `QueueEmpty` from arriving; start the sync early then. Once per
         // connection: a failed sync is retried by `group_sync_retry_tick`.
         let mut early_group_sync_started = false;
+        self.acknowledgment_retry_tick.reset();
+        self.sleep_monitor.reset();
         loop {
             let session_ready = self.session.is_ready();
             let groups_authoritative = self.session.groups_authoritative();
@@ -624,11 +634,15 @@ impl ConnectionSession {
                     &self.departed_groups,
                     groups_authoritative,
                     &self.timestamps,
+                    self.session.session_repairs_mut(),
                 ));
                 continue;
             }
             if self.projection.delivery_receipt_tasks.is_empty()
-                && let Some(receipt) = self.projection.delivery_receipts.start_next(session_ready)
+                && let Some(receipt) = self
+                    .projection
+                    .delivery_receipts
+                    .start_next(session_ready && self.session.is_queue_drained())
             {
                 spawn_delivery_receipt_attempt(
                     &mut self.projection.delivery_receipt_tasks,
@@ -652,6 +666,32 @@ impl ConnectionSession {
                     match received {
                         Some(Received::QueueEmpty) => {
                             self.session.reset_recovery_backoff();
+                            self.session.mark_queue_drained();
+                            self.projection.delivery_receipts.activate_retries();
+                            let pending_repairs = self.session.drain_pending_session_repairs();
+                            for recipient in pending_repairs {
+                                if !self.session.try_record_session_repair(recipient, Instant::now()) {
+                                    continue;
+                                }
+                                match phase_or_stop!(self.manager.reset_session(&recipient, self.timestamps.next())) {
+                                    Ok(()) => {}
+                                    Err(error) => {
+                                        self.sink.emit(Event::transient_error(format!(
+                                            "Could not reset session with {}: {error}",
+                                            recipient.service_id_string()
+                                        )));
+                                    }
+                                }
+                            }
+                            phase_or_stop!(retry_outbox(
+                                &mut self.manager,
+                                &self.repo,
+                                &self.sink,
+                                &self.departed_groups,
+                                &self.metadata_cache,
+                                self.session.groups_authoritative(),
+                            ));
+                            phase_or_stop!(emit_identity_changes(&self.manager, &self.sink));
                             if let Some(start) = contact_sync_start.take() {
                                 let _ = start.send(());
                             }
@@ -692,6 +732,19 @@ impl ConnectionSession {
                                 "Could not decrypt a message from {}; a session reset with that contact may fix this",
                                 sender.service_id_string()
                             )));
+                            if !self.session.is_queue_drained() {
+                                self.session.queue_session_repair(sender);
+                            } else if self.session.try_record_session_repair(sender, Instant::now()) {
+                                match phase_or_stop!(self.manager.reset_session(&sender, self.timestamps.next())) {
+                                    Ok(()) => {}
+                                    Err(error) => {
+                                        self.sink.emit(Event::transient_error(format!(
+                                            "Could not reset session with {}: {error}",
+                                            sender.service_id_string()
+                                        )));
+                                    }
+                                }
+                            }
                         }
                         Some(Received::Content(content)) => {
                             self.session.note_group_content(content_has_group_context(&content.body));
@@ -707,6 +760,7 @@ impl ConnectionSession {
                 }
                 command = async {
                     if session_ready
+                        && self.session.is_queue_drained()
                         && let Some(command) = self.deferred_commands.pop_front()
                     {
                         Some(command)
@@ -721,7 +775,7 @@ impl ConnectionSession {
                         self.stop_active_and_drain(receive_tasks).await;
                         return ControlFlow::Break(Ok(()));
                     };
-                    if !session_ready {
+                    if !session_ready || !self.session.is_queue_drained() {
                         handle_recovery_command(command, &mut self.deferred_commands);
                         continue;
                     }
@@ -840,7 +894,7 @@ impl ConnectionSession {
                         }
                     }
                 }
-                _ = self.retry_tick.tick(), if session_ready => {
+                _ = self.retry_tick.tick(), if session_ready && self.session.is_queue_drained() => {
                     self.projection.delivery_receipts.activate_retries();
                     phase_or_stop!(retry_outbox(
                         &mut self.manager,
@@ -854,6 +908,10 @@ impl ConnectionSession {
                 }
                 _ = self.acknowledgment_retry_tick.tick() => {
                     self.acknowledgments.activate_retries();
+                    if self.sleep_monitor.check() {
+                        self.session.request_immediate_reconnect();
+                        return ControlFlow::Continue("System wake detected".to_owned());
+                    }
                 }
                 result = group_sync_rx.recv() => {
                     let Some(result) = result else {
@@ -864,15 +922,17 @@ impl ConnectionSession {
                         Ok(()) => {
                             self.session.mark_groups_authoritative();
                             self.replay.activate_groups();
-                            phase_or_stop!(retry_outbox(
-                                &mut self.manager,
-                                &self.repo,
-                                &self.sink,
-                                &self.departed_groups,
-                                &self.metadata_cache,
-                                true,
-                            ));
-                            phase_or_stop!(emit_identity_changes(&self.manager, &self.sink));
+                            if self.session.is_queue_drained() {
+                                phase_or_stop!(retry_outbox(
+                                    &mut self.manager,
+                                    &self.repo,
+                                    &self.sink,
+                                    &self.departed_groups,
+                                    &self.metadata_cache,
+                                    true,
+                                ));
+                                phase_or_stop!(emit_identity_changes(&self.manager, &self.sink));
+                            }
                         }
                         Err(error) => {
                             self.session.mark_groups_pending();
@@ -881,7 +941,7 @@ impl ConnectionSession {
                         }
                     }
                 }
-                _ = self.group_sync_retry_tick.tick(), if session_ready && !groups_authoritative && receive_tasks.group_sync.is_none() => {
+                _ = self.group_sync_retry_tick.tick(), if session_ready && self.session.is_queue_drained() && !groups_authoritative && receive_tasks.group_sync.is_none() => {
                     receive_tasks.group_sync = Some(self.spawn_group_sync(group_sync_tx));
                 }
                 _ = wait_for_shutdown(&mut self.shutdown) => {
@@ -898,19 +958,21 @@ impl ConnectionSession {
                 return result;
             }
 
-            let (receive_started, mut messages, mut receive_task) =
+            self.session.reset_queue_drained();
+
+            let (receive_started, mut messages, mut receive_task, receive_stop) =
                 spawn_receive_driver(self.manager.clone());
             let mut receive_started = Box::pin(receive_started);
 
             let receive_started = match self
-                .wait_for_receive_start(&mut receive_started, &mut receive_task)
+                .wait_for_receive_start(&mut receive_started, &mut receive_task, &receive_stop)
                 .await
             {
                 ControlFlow::Break(result) => return result,
                 ControlFlow::Continue(output) => output,
             };
             if let Err(ReceiveStartError { message, transient }) = receive_started {
-                stop_receive_driver(&mut receive_task).await;
+                stop_receive_driver(&receive_stop, &mut receive_task).await;
                 let error = message;
                 self.ready.store(false, Ordering::Release);
                 if !transient {
@@ -957,6 +1019,7 @@ impl ConnectionSession {
             let (group_sync_tx, mut group_sync_rx) = tokio_mpsc::channel(1);
             let mut receive_tasks = ActiveReceiveTasks {
                 receive: receive_task,
+                receive_stop,
                 contact_sync,
                 avatar_fetch,
                 group_sync: None,
@@ -1059,20 +1122,25 @@ async fn receive_and_command_loop(
         acknowledgment_retry_tick,
         group_sync_retry_tick,
         session: SessionState::default(),
+        sleep_monitor: SleepMonitor::new(),
     };
 
     connection.run().await
 }
 
-pub(crate) fn spawn_receive_driver(
-    mut manager: Manager<SqliteStore, Registered>,
-) -> (
+pub(crate) type ReceiveDriverChannels = (
     oneshot::Receiver<Result<(), ReceiveStartError>>,
     tokio_mpsc::Receiver<Received>,
     tokio::task::JoinHandle<()>,
-) {
+    tokio::sync::watch::Sender<bool>,
+);
+
+pub(crate) fn spawn_receive_driver(
+    mut manager: Manager<SqliteStore, Registered>,
+) -> ReceiveDriverChannels {
     let (started_tx, started_rx) = oneshot::channel();
     let (messages_tx, messages_rx) = tokio_mpsc::channel(RECEIVE_EVENT_QUEUE_CAPACITY);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let task = tokio::task::spawn_local(async move {
         let messages = match manager.receive_messages().await {
             Ok(messages) => messages,
@@ -1088,26 +1156,55 @@ pub(crate) fn spawn_receive_driver(
         if started_tx.send(Ok(())).is_err() {
             return;
         }
-        forward_stream_to_channel(messages, messages_tx).await;
+        forward_stream_to_channel(messages, messages_tx, stop_rx).await;
     });
-    (started_rx, messages_rx, task)
+    (started_rx, messages_rx, task, stop_tx)
 }
 
-pub(crate) async fn forward_stream_to_channel<S, T>(stream: S, sender: tokio_mpsc::Sender<T>)
-where
+pub(crate) async fn forward_stream_to_channel<S, T>(
+    stream: S,
+    sender: tokio_mpsc::Sender<T>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) where
     S: futures::Stream<Item = T>,
 {
     pin_mut!(stream);
-    while let Some(item) = stream.next().await {
-        if sender.send(item).await.is_err() {
-            return;
+    while !*stop_rx.borrow() {
+        tokio::select! {
+            biased;
+            change = stop_rx.changed() => {
+                if change.is_err() || *stop_rx.borrow() {
+                    break;
+                }
+            }
+            item = stream.next() => {
+                match item {
+                    Some(item) => {
+                        if sender.send(item).await.is_err() {
+                            return;
+                        }
+                    }
+                    None => break,
+                }
+            }
         }
     }
 }
 
-async fn stop_receive_driver(task: &mut tokio::task::JoinHandle<()>) {
-    task.abort();
-    let _ = task.await;
+pub(crate) const RECEIVE_DRIVER_STOP_GRACE_PERIOD: Duration = Duration::from_millis(250);
+
+pub(crate) async fn stop_receive_driver(
+    stop_tx: &tokio::sync::watch::Sender<bool>,
+    task: &mut tokio::task::JoinHandle<()>,
+) {
+    let _ = stop_tx.send(true);
+    if tokio::time::timeout(RECEIVE_DRIVER_STOP_GRACE_PERIOD, &mut *task)
+        .await
+        .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 pub(crate) fn handle_recovery_command(command: Command, deferred_commands: &mut VecDeque<Command>) {
@@ -1232,14 +1329,13 @@ pub(crate) async fn stop_receive_tasks<F>(
 ) where
     F: Future<Output = ()>,
 {
-    tasks.receive.abort();
+    stop_receive_driver(&tasks.receive_stop, &mut tasks.receive).await;
     tasks.contact_sync.abort();
     tasks.avatar_fetch.abort();
     if let Some(group_sync) = tasks.group_sync.as_mut() {
         group_sync.abort();
     }
     let cleanup = async {
-        let _ = (&mut tasks.receive).await;
         let _ = (&mut tasks.contact_sync).await;
         let _ = (&mut tasks.avatar_fetch).await;
         if let Some(group_sync) = tasks.group_sync.as_mut() {
@@ -1413,8 +1509,9 @@ mod tests {
                 42
             });
             let (messages_tx, mut messages_rx) = tokio_mpsc::channel(1);
+            let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
             let forwarder =
-                tokio::task::spawn_local(forward_stream_to_channel(stream, messages_tx));
+                tokio::task::spawn_local(forward_stream_to_channel(stream, messages_tx, stop_rx));
 
             stream_started_rx.await.unwrap();
             let release = tokio::task::spawn_local(async move {
@@ -1878,5 +1975,77 @@ mod tests {
         assert!(read.is_none());
         assert_eq!(reset_session.request_id, 44);
         assert_eq!(reset_session.text.as_deref(), Some("recovery stopped"));
+    }
+
+    #[test]
+    fn stop_receive_driver_gracefully_allows_inflight_work_to_finish() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        runtime.block_on(local.run_until(async {
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let (messages_tx, mut messages_rx) = tokio_mpsc::channel(10);
+            let stream = futures::stream::iter(vec![1, 2, 3]);
+
+            let mut task =
+                tokio::task::spawn_local(forward_stream_to_channel(stream, messages_tx, stop_rx));
+
+            tokio::task::yield_now().await;
+
+            stop_receive_driver(&stop_tx, &mut task).await;
+            assert!(task.is_finished());
+
+            let mut received = Vec::new();
+            while let Ok(item) = messages_rx.try_recv() {
+                received.push(item);
+            }
+            assert_eq!(received, vec![1, 2, 3]);
+        }));
+    }
+
+    #[test]
+    fn stop_receive_driver_stops_idle_stream_immediately() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        runtime.block_on(local.run_until(async {
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let (messages_tx, _messages_rx) = tokio_mpsc::channel::<i32>(10);
+            let stream = futures::stream::pending();
+
+            let mut task =
+                tokio::task::spawn_local(forward_stream_to_channel(stream, messages_tx, stop_rx));
+
+            tokio::task::yield_now().await;
+
+            let start = tokio::time::Instant::now();
+            stop_receive_driver(&stop_tx, &mut task).await;
+            assert!(task.is_finished());
+            assert!(start.elapsed() < RECEIVE_DRIVER_STOP_GRACE_PERIOD);
+        }));
+    }
+
+    #[test]
+    fn stop_receive_driver_aborts_hanging_task_after_grace_period() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        runtime.block_on(local.run_until(async {
+            let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
+            let mut task = tokio::task::spawn_local(futures::future::pending::<()>());
+
+            tokio::task::yield_now().await;
+
+            let start = tokio::time::Instant::now();
+            stop_receive_driver(&stop_tx, &mut task).await;
+            assert!(task.is_finished());
+            assert!(start.elapsed() >= Duration::from_millis(200));
+        }));
     }
 }

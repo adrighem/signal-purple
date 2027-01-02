@@ -9,8 +9,8 @@ use presage::{Manager, manager::Registered};
 use presage_store_sqlite::SqliteStore;
 
 use super::coordinator::{
-    DepartedGroups, MessageTimestampAllocator, delivery_receipt_failure_action, handle_content,
-    projection_effect, report_storage_error,
+    DepartedGroups, MessageTimestampAllocator, SessionRepairs, delivery_receipt_failure_action,
+    handle_content, projection_effect, report_storage_error,
 };
 use super::protocol::SignalProtocol;
 use crate::acknowledgment::AcknowledgmentInbox;
@@ -209,6 +209,7 @@ pub(crate) async fn project_content<M: SignalProtocol, S: StorageOps>(
     departed_groups: &DepartedGroups,
     groups_authoritative: bool,
     timestamps: &MessageTimestampAllocator,
+    session_repairs: &mut SessionRepairs,
 ) {
     if !content_is_projectable(&content.body, groups_authoritative) {
         return;
@@ -226,6 +227,7 @@ pub(crate) async fn project_content<M: SignalProtocol, S: StorageOps>(
             departed_groups,
             &mut projection.delivery_receipts,
             timestamps,
+            session_repairs,
         )
         .await,
     );
@@ -508,6 +510,7 @@ pub(crate) async fn abort_delivery_receipt_tasks(
     receipts.release_in_flight();
 }
 
+#[allow(clippy::result_large_err)]
 pub(crate) async fn send_receipt_at_timestamp(
     manager: &mut Manager<SqliteStore, Registered>,
     recipient: ServiceId,
