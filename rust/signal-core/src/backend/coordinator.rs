@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::channel::oneshot;
 use presage::libsignal_service::content::{
@@ -187,12 +187,128 @@ pub(crate) enum RecoveryTransition {
     Continued,
 }
 
+pub(crate) const SLEEP_DETECTION_SLACK: Duration = Duration::from_secs(15);
+pub(crate) const ACKNOWLEDGMENT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SleepMonitor {
+    last_mono: Instant,
+    last_wall: SystemTime,
+}
+
+impl SleepMonitor {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_mono: Instant::now(),
+            last_wall: SystemTime::now(),
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.last_mono = Instant::now();
+        self.last_wall = SystemTime::now();
+    }
+
+    pub(crate) fn check(&mut self) -> bool {
+        self.check_at(
+            Instant::now(),
+            SystemTime::now(),
+            ACKNOWLEDGMENT_RETRY_INTERVAL,
+            SLEEP_DETECTION_SLACK,
+        )
+    }
+
+    pub(crate) fn check_at(
+        &mut self,
+        now_mono: Instant,
+        now_wall: SystemTime,
+        expected_interval: Duration,
+        slack: Duration,
+    ) -> bool {
+        let mono_elapsed = now_mono.saturating_duration_since(self.last_mono);
+        let wall_elapsed = now_wall.duration_since(self.last_wall).unwrap_or(Duration::ZERO);
+        self.last_mono = now_mono;
+        self.last_wall = now_wall;
+        let threshold = expected_interval.saturating_add(slack);
+        mono_elapsed > threshold || wall_elapsed > mono_elapsed.saturating_add(slack)
+    }
+}
+
+impl Default for SleepMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub(crate) const SESSION_REPAIR_COOLDOWN: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
+pub(crate) struct SessionRepairs {
+    last_repair: HashMap<ServiceId, Instant>,
+    pending: VecDeque<ServiceId>,
+    defer_until_drained: bool,
+}
+
+impl SessionRepairs {
+    pub(crate) fn try_repair(&mut self, peer: ServiceId, now: Instant) -> bool {
+        if self.defer_until_drained {
+            self.queue_pending(peer);
+            return false;
+        }
+        if let Some(last) = self.last_repair.get(&peer) {
+            if now.saturating_duration_since(*last) < SESSION_REPAIR_COOLDOWN {
+                return false;
+            }
+        }
+        self.last_repair.insert(peer, now);
+        true
+    }
+
+    pub(crate) fn queue_pending(&mut self, peer: ServiceId) {
+        if !self.pending.contains(&peer) {
+            self.pending.push_back(peer);
+        }
+    }
+
+    pub(crate) fn drain_pending(&mut self) -> Vec<ServiceId> {
+        self.pending.drain(..).collect()
+    }
+
+    pub(crate) fn set_defer_until_drained(&mut self, defer: bool) {
+        self.defer_until_drained = defer;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn reset(&mut self) {
+        self.last_repair.clear();
+        self.pending.clear();
+    }
+}
+
 pub(crate) struct SessionState {
     phase: SessionPhase,
     groups: GroupSnapshotState,
     recovery_backoff: RecoveryBackoff,
     last_recovery_error: Option<String>,
+    queue_drained: bool,
+    immediate_reconnect: bool,
+    session_repairs: SessionRepairs,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        let mut session_repairs = SessionRepairs::default();
+        session_repairs.set_defer_until_drained(true);
+        Self {
+            phase: SessionPhase::default(),
+            groups: GroupSnapshotState::default(),
+            recovery_backoff: RecoveryBackoff::default(),
+            last_recovery_error: None,
+            queue_drained: false,
+            immediate_reconnect: false,
+            session_repairs,
+        }
+    }
 }
 
 pub(crate) struct ReceiveStartError {
@@ -202,6 +318,7 @@ pub(crate) struct ReceiveStartError {
 
 pub(crate) struct ActiveReceiveTasks {
     pub(crate) receive: tokio::task::JoinHandle<()>,
+    pub(crate) receive_stop: tokio::sync::watch::Sender<bool>,
     pub(crate) contact_sync: tokio::task::JoinHandle<()>,
     pub(crate) avatar_fetch: tokio::task::JoinHandle<()>,
     pub(crate) group_sync: Option<tokio::task::JoinHandle<()>>,
@@ -389,6 +506,49 @@ impl SessionState {
         self.phase = SessionPhase::Ready;
     }
 
+    pub(crate) fn is_queue_drained(&self) -> bool {
+        self.queue_drained
+    }
+
+    pub(crate) fn mark_queue_drained(&mut self) {
+        self.queue_drained = true;
+        self.session_repairs.set_defer_until_drained(false);
+    }
+
+    pub(crate) fn reset_queue_drained(&mut self) {
+        self.queue_drained = false;
+        self.session_repairs.set_defer_until_drained(true);
+    }
+
+    pub(crate) fn queue_session_repair(&mut self, peer: ServiceId) {
+        self.session_repairs.queue_pending(peer);
+    }
+
+    pub(crate) fn drain_pending_session_repairs(&mut self) -> Vec<ServiceId> {
+        self.session_repairs.drain_pending()
+    }
+
+    pub(crate) fn try_record_session_repair(&mut self, peer: ServiceId, now: Instant) -> bool {
+        self.session_repairs.try_repair(peer, now)
+    }
+
+    pub(crate) fn session_repairs_mut(&mut self) -> &mut SessionRepairs {
+        &mut self.session_repairs
+    }
+
+    pub(crate) fn enter_immediate_recovery(&mut self, error: String) -> RecoveryTransition {
+        self.immediate_reconnect = true;
+        self.enter_recovery(error)
+    }
+
+    pub(crate) fn request_immediate_reconnect(&mut self) {
+        self.immediate_reconnect = true;
+    }
+
+    pub(crate) fn take_immediate_reconnect(&mut self) -> bool {
+        std::mem::take(&mut self.immediate_reconnect)
+    }
+
     pub(crate) fn reset_recovery_backoff(&mut self) {
         self.recovery_backoff.reset();
     }
@@ -401,13 +561,19 @@ impl SessionState {
         };
         self.phase = SessionPhase::Recovering;
         self.groups = GroupSnapshotState::Pending;
+        self.queue_drained = false;
+        self.session_repairs.set_defer_until_drained(true);
         self.last_recovery_error = Some(error);
         transition
     }
 
     pub(crate) fn next_recovery_delay(&mut self) -> Duration {
         debug_assert!(self.is_recovering());
-        self.recovery_backoff.next_delay()
+        if self.take_immediate_reconnect() {
+            Duration::ZERO
+        } else {
+            self.recovery_backoff.next_delay()
+        }
     }
 
     #[cfg(test)]
@@ -1331,7 +1497,7 @@ pub(crate) async fn handle_command<M: SignalProtocol, S: StorageOps>(
             recipient,
         } => {
             let result = match parse_recipient(&recipient) {
-                Some(recipient) => manager.clear_sessions(&recipient).await,
+                Some(recipient) => manager.reset_session(&recipient, timestamps.next()).await,
                 None => Err("Recipient is not a canonical Signal service identifier".into()),
             };
             match result {
@@ -1603,6 +1769,7 @@ pub(crate) async fn handle_content<M: SignalProtocol, S: StorageOps>(
     departed_groups: &DepartedGroups,
     delivery_receipts: &mut DeliveryReceiptQueue,
     timestamps: &MessageTimestampAllocator,
+    session_repairs: &mut SessionRepairs,
 ) -> ProjectionDisposition {
     let timestamp = content_timestamp(&content);
     let sender = content.metadata.sender.service_id_string();
@@ -1700,10 +1867,21 @@ pub(crate) async fn handle_content<M: SignalProtocol, S: StorageOps>(
                 ..Event::default()
             });
         }
-        ContentBody::DecryptionErrorMessage(_) => sink.emit(Event::error(
-            format!("A message from {sender} could not be decrypted"),
-            false,
-        )),
+        ContentBody::DecryptionErrorMessage(_) => {
+            let sender_id = content.metadata.sender;
+            sink.emit(Event::error(
+                format!("A message from {sender} could not be decrypted"),
+                false,
+            ));
+            if sender_id != ServiceId::Aci(local_aci)
+                && session_repairs.try_repair(sender_id, Instant::now())
+            {
+                tracing::info!(peer = %sender, "Initiating self-healing session reset after decryption error");
+                if let Err(error) = manager.reset_session(&sender_id, timestamps.next()).await {
+                    tracing::warn!(%error, peer = %sender, "Could not self-heal Signal session");
+                }
+            }
+        }
         _ => {}
     }
     ProjectionDisposition::Complete
@@ -3364,5 +3542,104 @@ mod tests {
         assert_eq!(events[0].title.as_deref(), Some("Real group"));
         assert_eq!(events[1].title.as_deref(), Some("Card"));
         assert_eq!(events[1].peer_id.as_deref(), Some(TEST_SENDER));
+    }
+
+    #[test]
+    fn sleep_monitor_detects_wall_clock_and_monotonic_jumps() {
+        let mut monitor = SleepMonitor::new();
+        let base_mono = monitor.last_mono;
+        let base_wall = monitor.last_wall;
+        let expected = Duration::from_secs(5);
+        let slack = Duration::from_secs(15);
+
+        // Normal 6-second tick: neither monotonic nor wall-clock exceeds threshold.
+        assert!(!monitor.check_at(
+            base_mono + Duration::from_secs(6),
+            base_wall + Duration::from_secs(6),
+            expected,
+            slack,
+        ));
+
+        // Linux suspend: monotonic clock advances only 2s while wall-clock jumps 25s.
+        assert!(monitor.check_at(
+            base_mono + Duration::from_secs(8),
+            base_wall + Duration::from_secs(31),
+            expected,
+            slack,
+        ));
+
+        // Monotonic stall / VM freeze: both clocks jump 25s (> 5s + 15s).
+        assert!(monitor.check_at(
+            base_mono + Duration::from_secs(33),
+            base_wall + Duration::from_secs(56),
+            expected,
+            slack,
+        ));
+    }
+
+    #[test]
+    fn session_repairs_enforces_per_peer_cooldown() {
+        let mut repairs = SessionRepairs::default();
+        let peer_a = ServiceId::parse_from_service_id_string(
+            "00000000-0000-4000-8000-000000000001",
+        )
+        .unwrap();
+        let peer_b = ServiceId::parse_from_service_id_string(
+            "00000000-0000-4000-8000-000000000002",
+        )
+        .unwrap();
+        let base = Instant::now();
+
+        // Initial repair for peer_a allowed
+        assert!(repairs.try_repair(peer_a, base));
+
+        // Repeated repair for peer_a within cooldown rejected
+        assert!(!repairs.try_repair(peer_a, base + Duration::from_secs(30)));
+
+        // Independent peer_b allowed within same timeframe
+        assert!(repairs.try_repair(peer_b, base + Duration::from_secs(30)));
+
+        // After 61 seconds, peer_a allowed again
+        assert!(repairs.try_repair(peer_a, base + Duration::from_secs(61)));
+
+        // Reset clears cooldowns
+        repairs.reset();
+        assert!(repairs.try_repair(peer_a, base + Duration::from_secs(62)));
+    }
+
+    #[test]
+    fn session_state_tracks_queue_drained_and_immediate_reconnect() {
+        let mut state = SessionState::default();
+        assert!(!state.is_queue_drained());
+
+        state.mark_queue_drained();
+        assert!(state.is_queue_drained());
+
+        let peer = ServiceId::parse_from_service_id_string(
+            "00000000-0000-4000-8000-000000000001",
+        )
+        .unwrap();
+        state.queue_session_repair(peer);
+        state.queue_session_repair(peer);
+        let drained = state.drain_pending_session_repairs();
+        assert_eq!(drained, vec![peer]);
+        assert!(state.drain_pending_session_repairs().is_empty());
+
+        state.mark_queue_drained();
+        assert!(state.is_queue_drained());
+
+        state.enter_immediate_recovery("wake".into());
+        assert!(!state.is_queue_drained());
+        assert!(state.is_recovering());
+        assert_eq!(state.next_recovery_delay(), Duration::ZERO);
+        assert!(!state.take_immediate_reconnect());
+
+        state.mark_ready();
+        assert!(!state.is_recovering());
+        state.request_immediate_reconnect();
+        assert!(!state.is_recovering());
+        assert_eq!(state.enter_recovery("wake".into()), RecoveryTransition::Entered);
+        assert_eq!(state.next_recovery_delay(), Duration::ZERO);
+        assert!(!state.take_immediate_reconnect());
     }
 }

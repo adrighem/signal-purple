@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use presage::Manager;
 use presage::libsignal_service::content::ContentBody;
-use presage::libsignal_service::protocol::{Aci, ServiceId};
+use presage::libsignal_service::protocol::{Aci, ServiceId, SessionStore};
+use presage::libsignal_service::push_service::DEFAULT_DEVICE_ID;
 use presage::libsignal_service::sender::AttachmentSpec;
+use presage::libsignal_service::session_store::SessionStoreExt;
 use presage::manager::{LeaveGroupOutcome, Registered};
 use presage::proto::{AttachmentPointer, Preview};
+use presage::store::Store;
 use presage_store_sqlite::SqliteStore;
 
 /// The subset of `presage::Manager` operations this crate's command/content
@@ -45,7 +48,39 @@ pub(crate) trait SignalProtocol: Clone {
 
     async fn leave_group(&mut self, master_key: &[u8; 32]) -> Result<LeaveGroupOutcome, String>;
 
-    async fn clear_sessions(&self, recipient: &ServiceId) -> Result<(), String>;
+    async fn reset_session(&mut self, recipient: &ServiceId, timestamp: u64) -> Result<(), String>;
+}
+
+async fn archive_store_sessions<S>(
+    store: &mut S,
+    recipient: &ServiceId,
+) -> Result<(), String>
+where
+    S: SessionStore + SessionStoreExt,
+{
+    let sub_devices = store
+        .get_sub_device_sessions(recipient)
+        .await
+        .map_err(|error| error.to_string())?;
+
+    for device in sub_devices.into_iter().chain(std::iter::once(*DEFAULT_DEVICE_ID)) {
+        let address = recipient.to_protocol_address(device);
+        if let Some(mut session) = store
+            .load_session(&address)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            session
+                .archive_current_state()
+                .map_err(|error| error.to_string())?;
+            store
+                .store_session(&address, &session)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
+
+    Ok(())
 }
 
 impl SignalProtocol for Manager<SqliteStore, Registered> {
@@ -106,10 +141,24 @@ impl SignalProtocol for Manager<SqliteStore, Registered> {
             .map_err(|error| error.to_string())
     }
 
-    async fn clear_sessions(&self, recipient: &ServiceId) -> Result<(), String> {
-        Manager::clear_sessions(self, recipient)
-            .await
-            .map_err(|error| error.to_string())
+    async fn reset_session(&mut self, recipient: &ServiceId, timestamp: u64) -> Result<(), String> {
+        match recipient {
+            ServiceId::Aci(_) => Manager::send_session_reset(self, recipient, timestamp)
+                .await
+                .map_err(|error| error.to_string()),
+            ServiceId::Pni(_) => {
+                let mut aci_store = self.store().aci_protocol_store();
+                archive_store_sessions(&mut aci_store, recipient).await?;
+                let mut pni_store = self.store().pni_protocol_store();
+                archive_store_sessions(&mut pni_store, recipient).await?;
+
+                let message: ContentBody = presage::proto::NullMessage::default().into();
+                Manager::send_message(self, *recipient, message, timestamp)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(())
+            }
+        }
     }
 }
 
@@ -138,6 +187,7 @@ pub(crate) mod fake {
         pub link_preview_requests: Arc<Mutex<Vec<String>>>,
         /// Result of `get_attachment`; `None` yields an empty download.
         pub attachment_result: Option<Result<Vec<u8>, String>>,
+        pub reset_sessions: Arc<Mutex<Vec<(ServiceId, u64)>>>,
     }
 
     impl SignalProtocol for FakeSignalProtocol {
@@ -218,7 +268,15 @@ pub(crate) mod fake {
             })
         }
 
-        async fn clear_sessions(&self, recipient: &ServiceId) -> Result<(), String> {
+        async fn reset_session(
+            &mut self,
+            recipient: &ServiceId,
+            timestamp: u64,
+        ) -> Result<(), String> {
+            self.reset_sessions
+                .lock()
+                .unwrap()
+                .push((*recipient, timestamp));
             self.cleared_sessions.lock().unwrap().push(*recipient);
             Ok(())
         }
@@ -230,8 +288,9 @@ pub(crate) mod fake {
         let service_id =
             ServiceId::parse_from_service_id_string("00000000-0000-4000-8000-000000000001")
                 .unwrap();
-        protocol.clear_sessions(&service_id).await.unwrap();
+        protocol.reset_session(&service_id, 42).await.unwrap();
         assert_eq!(*protocol.cleared_sessions.lock().unwrap(), vec![service_id]);
+        assert_eq!(*protocol.reset_sessions.lock().unwrap(), vec![(service_id, 42)]);
 
         let group_key = [42u8; 32];
         let outcome = protocol.leave_group(&group_key).await.unwrap();
