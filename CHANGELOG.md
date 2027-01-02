@@ -4,6 +4,13 @@ All notable changes are documented here. The project follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for stable releases.
 
+## [1.9.1](https://github.com/adrighem/signal-purple/compare/v1.9.0...v1.9.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **core:** handle session repairs, system wake, and receive driver stop ([#148](https://github.com/adrighem/signal-purple/issues/148)) ([@adrighem](https://github.com/adrighem)) ([c0ba08f](https://github.com/adrighem/signal-purple/commit/c0ba08fe3cdc00630bce83a4cc8f62ef67158c26))
+
 ## [1.9.0](https://github.com/adrighem/signal-purple/compare/v1.8.0...v1.9.0) (2026-12-05)
 
 
