@@ -226,7 +226,9 @@ impl SleepMonitor {
         slack: Duration,
     ) -> bool {
         let mono_elapsed = now_mono.saturating_duration_since(self.last_mono);
-        let wall_elapsed = now_wall.duration_since(self.last_wall).unwrap_or(Duration::ZERO);
+        let wall_elapsed = now_wall
+            .duration_since(self.last_wall)
+            .unwrap_or(Duration::ZERO);
         self.last_mono = now_mono;
         self.last_wall = now_wall;
         let threshold = expected_interval.saturating_add(slack);
@@ -255,10 +257,12 @@ impl SessionRepairs {
             self.queue_pending(peer);
             return false;
         }
-        if let Some(last) = self.last_repair.get(&peer) {
-            if now.saturating_duration_since(*last) < SESSION_REPAIR_COOLDOWN {
-                return false;
-            }
+        if self
+            .last_repair
+            .get(&peer)
+            .is_some_and(|last| now.saturating_duration_since(*last) < SESSION_REPAIR_COOLDOWN)
+        {
+            return false;
         }
         self.last_repair.insert(peer, now);
         true
@@ -3580,14 +3584,12 @@ mod tests {
     #[test]
     fn session_repairs_enforces_per_peer_cooldown() {
         let mut repairs = SessionRepairs::default();
-        let peer_a = ServiceId::parse_from_service_id_string(
-            "00000000-0000-4000-8000-000000000001",
-        )
-        .unwrap();
-        let peer_b = ServiceId::parse_from_service_id_string(
-            "00000000-0000-4000-8000-000000000002",
-        )
-        .unwrap();
+        let peer_a =
+            ServiceId::parse_from_service_id_string("00000000-0000-4000-8000-000000000001")
+                .unwrap();
+        let peer_b =
+            ServiceId::parse_from_service_id_string("00000000-0000-4000-8000-000000000002")
+                .unwrap();
         let base = Instant::now();
 
         // Initial repair for peer_a allowed
@@ -3615,10 +3617,8 @@ mod tests {
         state.mark_queue_drained();
         assert!(state.is_queue_drained());
 
-        let peer = ServiceId::parse_from_service_id_string(
-            "00000000-0000-4000-8000-000000000001",
-        )
-        .unwrap();
+        let peer = ServiceId::parse_from_service_id_string("00000000-0000-4000-8000-000000000001")
+            .unwrap();
         state.queue_session_repair(peer);
         state.queue_session_repair(peer);
         let drained = state.drain_pending_session_repairs();
@@ -3638,7 +3638,10 @@ mod tests {
         assert!(!state.is_recovering());
         state.request_immediate_reconnect();
         assert!(!state.is_recovering());
-        assert_eq!(state.enter_recovery("wake".into()), RecoveryTransition::Entered);
+        assert_eq!(
+            state.enter_recovery("wake".into()),
+            RecoveryTransition::Entered
+        );
         assert_eq!(state.next_recovery_delay(), Duration::ZERO);
         assert!(!state.take_immediate_reconnect());
     }

@@ -670,8 +670,12 @@ impl ConnectionSession {
                             self.projection.delivery_receipts.activate_retries();
                             let pending_repairs = self.session.drain_pending_session_repairs();
                             for recipient in pending_repairs {
-                                if self.session.try_record_session_repair(recipient.clone(), Instant::now()) {
-                                    if let Err(error) = phase_or_stop!(self.manager.reset_session(&recipient, self.timestamps.next())) {
+                                if !self.session.try_record_session_repair(recipient, Instant::now()) {
+                                    continue;
+                                }
+                                match phase_or_stop!(self.manager.reset_session(&recipient, self.timestamps.next())) {
+                                    Ok(()) => {}
+                                    Err(error) => {
                                         self.sink.emit(Event::transient_error(format!(
                                             "Could not reset session with {}: {error}",
                                             recipient.service_id_string()
@@ -728,17 +732,18 @@ impl ConnectionSession {
                                 "Could not decrypt a message from {}; a session reset with that contact may fix this",
                                 sender.service_id_string()
                             )));
-                            if self.session.is_queue_drained() {
-                                if self.session.try_record_session_repair(sender.clone(), Instant::now()) {
-                                    if let Err(error) = phase_or_stop!(self.manager.reset_session(&sender, self.timestamps.next())) {
+                            if !self.session.is_queue_drained() {
+                                self.session.queue_session_repair(sender);
+                            } else if self.session.try_record_session_repair(sender, Instant::now()) {
+                                match phase_or_stop!(self.manager.reset_session(&sender, self.timestamps.next())) {
+                                    Ok(()) => {}
+                                    Err(error) => {
                                         self.sink.emit(Event::transient_error(format!(
                                             "Could not reset session with {}: {error}",
                                             sender.service_id_string()
                                         )));
                                     }
                                 }
-                            } else {
-                                self.session.queue_session_repair(sender);
                             }
                         }
                         Some(Received::Content(content)) => {
@@ -1123,14 +1128,16 @@ async fn receive_and_command_loop(
     connection.run().await
 }
 
-pub(crate) fn spawn_receive_driver(
-    mut manager: Manager<SqliteStore, Registered>,
-) -> (
+pub(crate) type ReceiveDriverChannels = (
     oneshot::Receiver<Result<(), ReceiveStartError>>,
     tokio_mpsc::Receiver<Received>,
     tokio::task::JoinHandle<()>,
     tokio::sync::watch::Sender<bool>,
-) {
+);
+
+pub(crate) fn spawn_receive_driver(
+    mut manager: Manager<SqliteStore, Registered>,
+) -> ReceiveDriverChannels {
     let (started_tx, started_rx) = oneshot::channel();
     let (messages_tx, messages_rx) = tokio_mpsc::channel(RECEIVE_EVENT_QUEUE_CAPACITY);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -1191,7 +1198,10 @@ pub(crate) async fn stop_receive_driver(
     task: &mut tokio::task::JoinHandle<()>,
 ) {
     let _ = stop_tx.send(true);
-    if tokio::time::timeout(RECEIVE_DRIVER_STOP_GRACE_PERIOD, &mut *task).await.is_err() {
+    if tokio::time::timeout(RECEIVE_DRIVER_STOP_GRACE_PERIOD, &mut *task)
+        .await
+        .is_err()
+    {
         task.abort();
         let _ = task.await;
     }
@@ -1979,11 +1989,8 @@ mod tests {
             let (messages_tx, mut messages_rx) = tokio_mpsc::channel(10);
             let stream = futures::stream::iter(vec![1, 2, 3]);
 
-            let mut task = tokio::task::spawn_local(forward_stream_to_channel(
-                stream,
-                messages_tx,
-                stop_rx,
-            ));
+            let mut task =
+                tokio::task::spawn_local(forward_stream_to_channel(stream, messages_tx, stop_rx));
 
             tokio::task::yield_now().await;
 
@@ -2010,11 +2017,8 @@ mod tests {
             let (messages_tx, _messages_rx) = tokio_mpsc::channel::<i32>(10);
             let stream = futures::stream::pending();
 
-            let mut task = tokio::task::spawn_local(forward_stream_to_channel(
-                stream,
-                messages_tx,
-                stop_rx,
-            ));
+            let mut task =
+                tokio::task::spawn_local(forward_stream_to_channel(stream, messages_tx, stop_rx));
 
             tokio::task::yield_now().await;
 

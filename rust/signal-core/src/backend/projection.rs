@@ -510,6 +510,7 @@ pub(crate) async fn abort_delivery_receipt_tasks(
     receipts.release_in_flight();
 }
 
+#[allow(clippy::result_large_err)]
 pub(crate) async fn send_receipt_at_timestamp(
     manager: &mut Manager<SqliteStore, Registered>,
     recipient: ServiceId,

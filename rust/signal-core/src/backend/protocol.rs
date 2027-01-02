@@ -51,10 +51,7 @@ pub(crate) trait SignalProtocol: Clone {
     async fn reset_session(&mut self, recipient: &ServiceId, timestamp: u64) -> Result<(), String>;
 }
 
-async fn archive_store_sessions<S>(
-    store: &mut S,
-    recipient: &ServiceId,
-) -> Result<(), String>
+async fn archive_store_sessions<S>(store: &mut S, recipient: &ServiceId) -> Result<(), String>
 where
     S: SessionStore + SessionStoreExt,
 {
@@ -63,7 +60,10 @@ where
         .await
         .map_err(|error| error.to_string())?;
 
-    for device in sub_devices.into_iter().chain(std::iter::once(*DEFAULT_DEVICE_ID)) {
+    for device in sub_devices
+        .into_iter()
+        .chain(std::iter::once(*DEFAULT_DEVICE_ID))
+    {
         let address = recipient.to_protocol_address(device);
         if let Some(mut session) = store
             .load_session(&address)
@@ -290,7 +290,10 @@ pub(crate) mod fake {
                 .unwrap();
         protocol.reset_session(&service_id, 42).await.unwrap();
         assert_eq!(*protocol.cleared_sessions.lock().unwrap(), vec![service_id]);
-        assert_eq!(*protocol.reset_sessions.lock().unwrap(), vec![(service_id, 42)]);
+        assert_eq!(
+            *protocol.reset_sessions.lock().unwrap(),
+            vec![(service_id, 42)]
+        );
 
         let group_key = [42u8; 32];
         let outcome = protocol.leave_group(&group_key).await.unwrap();
